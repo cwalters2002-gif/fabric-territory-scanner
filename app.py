@@ -11,11 +11,12 @@ st.set_page_config(
     layout="wide",
 )
 
-USER_AGENT = "BritespanTerritoryScanner/1.0 (dealer-prospecting-tool)"
+USER_AGENT = "BritespanTerritoryScanner/1.1 (dealer-prospecting-tool)"
 
 OVERPASS_SERVERS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ]
 
 # --- CACHED API HELPERS (Protects rate limits across multiple users) ---
@@ -57,20 +58,45 @@ def query_overpass_zones(lat: float, lon: float, radius_miles: int, categories: 
     if not clauses:
         return []
 
-    overpass_query = f"[out:json][timeout:60];\n(\n  " + "\n  ".join(clauses) + "\n);\nout center tags;"
+    overpass_query = f"[out:json][timeout:45];\n(\n  " + "\n  ".join(clauses) + "\n);\nout center tags;"
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-    last_error = None
+    diagnostics = []
     for server in OVERPASS_SERVERS:
-        try:
-            resp = requests.post(server, data={"data": overpass_query}, headers=headers, timeout=65)
-            resp.raise_for_status()
-            return resp.json().get("elements", [])
-        except Exception as exc:
-            last_error = exc
-            continue
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    server,
+                    data={"data": overpass_query},
+                    headers=headers,
+                    timeout=50,
+                )
+                body_text = (resp.text or "").strip()
+                if resp.status_code != 200:
+                    diagnostics.append(f"{server} -> HTTP {resp.status_code}")
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if not body_text or not body_text.lstrip().startswith("{"):
+                    snippet = body_text[:80].replace("\n", " ") if body_text else "empty body"
+                    diagnostics.append(f"{server} -> non-JSON response ({snippet})")
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
 
-    raise RuntimeError(f"Map data servers are temporarily busy. Please try again in a minute. ({last_error})")
+                payload = resp.json()
+                if "elements" not in payload:
+                    diagnostics.append(f"{server} -> missing 'elements' key")
+                    continue
+
+                return payload.get("elements", [])
+            except Exception as exc:
+                diagnostics.append(f"{server} -> {type(exc).__name__}: {exc}")
+                time.sleep(1.5 * (attempt + 1))
+
+    raise RuntimeError(
+        "Map data servers returned busy or empty responses after retries. "
+        "Try a smaller search radius (e.g., 10–15 miles) or fewer categories at once. "
+        f"Details: {' | '.join(diagnostics[-3:])}"
+    )
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -105,7 +131,6 @@ def build_territory_kml(territory_name: str, elements: list) -> tuple[str, int]:
         "farmyard": kml.newfolder(name="Farmyards & Ag Hubs"),
         "works": kml.newfolder(name="Works & Depots"),
     }
-    # Pre-create an empty folder so users have a ready spot to drop confirmed pins
     kml.newfolder(name="Fabric Building Hits")
 
     count = 0
