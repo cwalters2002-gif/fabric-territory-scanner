@@ -2,3 +2,9 @@ streamlit
 requests
 simplekml
 pandas
+ultralytics-opencv-headless
+pystac-client
+planetary-computer
+rasterio
+pillow
+numpy
